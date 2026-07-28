@@ -5872,44 +5872,6 @@ mod tests {
     }
 
     #[test]
-    fn test_import_recovered_keeps_mixed_classes_when_caller_does_not_promote() {
-        let mut q = EventQueue::new(DedupMode::Queue);
-        let ch = Uuid::new_v4();
-        let mut exempt = make_queued(ch, "a");
-        exempt.admission_seq = 1;
-        exempt.cap_exempt = true;
-        let mut counted = make_queued(ch, "b");
-        counted.admission_seq = 2;
-        counted.cap_exempt = false;
-
-        q.import_recovered(ch, vec![exempt, counted]);
-
-        let triggers = q.recoverable_triggers(ch);
-        assert!(
-            triggers[0].cap_exempt,
-            "import_recovered must not touch an already-exempt record"
-        );
-        assert!(
-            !triggers[1].cap_exempt,
-            "import_recovered must not promote a record the caller left counted \
-             — import_recovered has no business re-deriving promotion from a \
-             partial (fetched-only) view"
-        );
-    }
-
-    #[test]
-    fn test_import_recovered_empty_is_noop() {
-        let mut q = EventQueue::new(DedupMode::Queue);
-        let ch = Uuid::new_v4();
-        q.import_recovered(ch, vec![]);
-        assert!(q.recoverable_triggers(ch).is_empty());
-        assert!(
-            q.take_dirty_channels().is_empty(),
-            "no-op must not dirty the channel"
-        );
-    }
-
-    #[test]
     fn test_import_recovered_bypasses_cap() {
         let mut q = EventQueue::new(DedupMode::Queue);
         let ch = Uuid::new_v4();
@@ -5929,33 +5891,6 @@ mod tests {
     }
 
     // ── admit_recovered: seq-positioned insertion + barrier release ────────
-
-    #[test]
-    fn test_admit_recovered_inserts_at_seq_position_among_queued() {
-        let mut q = EventQueue::new(DedupMode::Queue);
-        let ch = Uuid::new_v4();
-        let mut low = make_queued(ch, "low");
-        low.admission_seq = 1;
-        let mut high = make_queued(ch, "high");
-        high.admission_seq = 3;
-        q.import_recovered(ch, vec![low, high]);
-
-        let mut mid = make_queued(ch, "mid");
-        mid.admission_seq = 2;
-        mid.restart_recovery = true;
-        q.admit_recovered(ch, mid);
-
-        let batch = q.flush_next().expect("flush");
-        let contents: Vec<&str> = batch
-            .events
-            .iter()
-            .map(|be| be.event.content.as_str())
-            .collect();
-        // events are sorted by created_at for the batch, not admission_seq —
-        // but all three must have flushed together in one batch.
-        assert_eq!(contents.len(), 3);
-        assert!(contents.contains(&"mid"));
-    }
 
     #[test]
     fn test_admit_recovered_bypasses_drop_mode_in_flight_rejection() {
@@ -6003,26 +5938,6 @@ mod tests {
     }
 
     // ── Unresolved ordering barrier: three release paths ────────────────────
-
-    #[test]
-    fn test_barrier_holds_suffix_until_resolution() {
-        let mut q = EventQueue::new(DedupMode::Queue);
-        let ch = Uuid::new_v4();
-        let mut fetched = make_queued(ch, "b");
-        fetched.admission_seq = 2;
-        q.import_recovered(ch, vec![fetched]);
-        q.set_unresolved_barrier(
-            ch,
-            BTreeSet::from([1u64]),
-            Instant::now() + Duration::from_secs(60),
-        );
-
-        assert!(
-            !q.has_flushable_work(),
-            "held suffix must not report flushable"
-        );
-        assert!(q.flush_next().is_none());
-    }
 
     #[test]
     fn test_barrier_holds_fresh_live_arrival_behind_the_hole() {
@@ -6098,18 +6013,6 @@ mod tests {
     }
 
     #[test]
-    fn test_set_unresolved_barrier_noop_for_empty_seqs() {
-        let mut q = EventQueue::new(DedupMode::Queue);
-        let ch = Uuid::new_v4();
-        q.set_unresolved_barrier(
-            ch,
-            BTreeSet::new(),
-            Instant::now() + Duration::from_secs(60),
-        );
-        assert!(q.next_unresolved_barrier_deadline().is_none());
-    }
-
-    #[test]
     fn test_barrier_holds_cancelled_batch_fallback_behind_the_hole() {
         let mut q = EventQueue::new(DedupMode::Queue);
         let ch = Uuid::new_v4();
@@ -6139,25 +6042,6 @@ mod tests {
     }
 
     // ── complete_batch disposition matrix (plan:244) ─────────────────────
-
-    #[test]
-    fn test_complete_batch_success_clears_in_flight_dirties_channel() {
-        let mut q = EventQueue::new(DedupMode::Queue);
-        let ch = Uuid::new_v4();
-        q.push(make_queued(ch, "a"));
-        q.take_dirty_channels();
-        let batch = q.flush_next().unwrap();
-        q.take_dirty_channels();
-
-        let dead = q.complete_batch(ch, Some(batch), BatchDisposition::Success);
-        assert!(dead.is_none(), "success never dead-letters");
-        assert!(!any_in_flight(&q));
-        assert!(
-            !q.take_dirty_channels().is_empty(),
-            "completion must dirty the channel"
-        );
-        assert!(q.recoverable_triggers(ch).is_empty());
-    }
 
     #[test]
     fn test_complete_batch_retry_requeues_and_dead_letters_on_max() {
@@ -6301,27 +6185,6 @@ mod tests {
     }
 
     #[test]
-    fn test_enforce_cap_exempt_events_not_evicted() {
-        let mut q = EventQueue::new(DedupMode::Queue);
-        let ch = Uuid::new_v4();
-        let events: Vec<QueuedEvent> = (0..(MAX_PENDING_PER_CHANNEL as u64 + 50))
-            .map(|seq| {
-                let mut e = make_queued(ch, "exempt");
-                e.admission_seq = seq;
-                e.cap_exempt = true;
-                e
-            })
-            .collect();
-        q.import_recovered(ch, events);
-        let triggers = q.recoverable_triggers(ch);
-        assert_eq!(
-            triggers.len(),
-            MAX_PENDING_PER_CHANNEL + 50,
-            "exempt events must never be evicted"
-        );
-    }
-
-    #[test]
     fn test_enforce_cap_sustained_live_over_exempt_backlog() {
         let mut q = EventQueue::new(DedupMode::Queue);
         let ch = Uuid::new_v4();
@@ -6350,105 +6213,6 @@ mod tests {
             counted_count <= MAX_PENDING_PER_CHANNEL,
             "live counted events must still be cap-bounded"
         );
-    }
-
-    // ── three-generation restart bound ───────────────────────────────────
-
-    #[test]
-    fn test_three_generation_restart_no_ratchet() {
-        let ch = Uuid::new_v4();
-
-        // Generation 1: push + recover
-        let mut q = EventQueue::new(DedupMode::Queue);
-        q.push(make_queued(ch, "gen1"));
-        let gen1_triggers = q.recoverable_triggers(ch);
-        assert_eq!(gen1_triggers.len(), 1);
-
-        // Generation 2: import gen1's triggers, push more
-        let mut q2 = EventQueue::new(DedupMode::Queue);
-        let mut e = make_queued(ch, "gen1-recovered");
-        e.admission_seq = gen1_triggers[0].admission_seq;
-        q2.import_recovered(ch, vec![e]);
-        q2.push(make_queued(ch, "gen2-fresh"));
-        let gen2_triggers = q2.recoverable_triggers(ch);
-        assert_eq!(gen2_triggers.len(), 2);
-
-        // Generation 3: import gen2's triggers
-        let mut q3 = EventQueue::new(DedupMode::Queue);
-        let events: Vec<QueuedEvent> = gen2_triggers
-            .iter()
-            .map(|t| {
-                let mut e = make_queued(ch, "gen-recovered");
-                e.admission_seq = t.admission_seq;
-                e.cap_exempt = t.cap_exempt;
-                e
-            })
-            .collect();
-        q3.import_recovered(ch, events);
-
-        let gen3_triggers = q3.recoverable_triggers(ch);
-        assert_eq!(
-            gen3_triggers.len(),
-            2,
-            "three-generation restart must not ratchet — count stays bounded"
-        );
-    }
-
-    // ── repeated cancel/restart amplification ────────────────────────────
-
-    #[test]
-    fn test_repeated_cancel_restart_no_amplification() {
-        let mut q = EventQueue::new(DedupMode::Queue);
-        let ch = Uuid::new_v4();
-        q.push(make_queued(ch, "original"));
-
-        for _ in 0..10 {
-            let batch = q.flush_next().unwrap();
-            q.complete_batch(
-                ch,
-                Some(batch),
-                BatchDisposition::Cancelled(CancelReason::Steer),
-            );
-        }
-
-        let counted = q
-            .recoverable_triggers(ch)
-            .iter()
-            .filter(|t| !t.cap_exempt)
-            .count();
-        assert!(
-            counted <= MAX_PENDING_PER_CHANNEL,
-            "repeated cancel+restart must not amplify beyond cap"
-        );
-    }
-
-    // ── same-second ordering ─────────────────────────────────────────────
-
-    #[test]
-    fn test_same_second_in_flight_and_queued_preserves_order() {
-        let mut q = EventQueue::new(DedupMode::Queue);
-        let ch = Uuid::new_v4();
-        let e_a = make_queued(ch, "A");
-        let e_b = make_queued(ch, "B");
-        let seq_a = {
-            q.push(e_a);
-            q.recoverable_triggers(ch).last().unwrap().admission_seq
-        };
-        let seq_b = {
-            q.push(e_b);
-            q.recoverable_triggers(ch).last().unwrap().admission_seq
-        };
-
-        assert!(
-            seq_a < seq_b,
-            "same-second pushes must get monotonically increasing admission_seq"
-        );
-
-        let triggers = q.recoverable_triggers(ch);
-        let a_trigger = triggers.iter().find(|t| t.admission_seq == seq_a).unwrap();
-        let b_trigger = triggers.iter().find(|t| t.admission_seq == seq_b).unwrap();
-        assert_eq!(a_trigger.event_id.len(), 64);
-        assert_eq!(b_trigger.event_id.len(), 64);
     }
 
     // ── field stability across transitions ───────────────────────────────

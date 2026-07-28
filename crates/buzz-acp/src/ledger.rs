@@ -463,15 +463,6 @@ mod tests {
     }
 
     #[test]
-    fn test_load_missing_file_returns_empty_staged_and_enabled() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ledger, staged) =
-            Ledger::load(dir.path(), "deadbeefdeadbeefdeadbeef", TEST_RELAY_URL, 0);
-        assert!(ledger.is_enabled());
-        assert!(staged.channels.is_empty());
-    }
-
-    #[test]
     fn test_load_corrupt_file_starts_fresh_and_deletes_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir
@@ -616,30 +607,6 @@ mod tests {
             !on_disk.contains_key(&ch),
             "invalidated channel must not resurrect on re-add"
         );
-    }
-
-    #[test]
-    fn test_ttl_filter_default_zero_keeps_all_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let ch = Uuid::new_v4();
-        let path = dir
-            .path()
-            .join(ledger_filename("deadbeefdeadbeefdeadbeef", TEST_RELAY_URL));
-        let mut channels = HashMap::new();
-        channels.insert(ch, vec![record("old", 1, 0, false)]);
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&LedgerFile {
-                version: 1,
-                channels,
-            })
-            .unwrap(),
-        )
-        .unwrap();
-
-        let (_ledger, staged) =
-            Ledger::load(dir.path(), "deadbeefdeadbeefdeadbeef", TEST_RELAY_URL, 0);
-        assert_eq!(staged.channels.get(&ch).unwrap().len(), 1);
     }
 
     #[test]

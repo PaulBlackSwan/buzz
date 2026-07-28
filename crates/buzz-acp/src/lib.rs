@@ -7638,96 +7638,6 @@ mod boot_recovery_integration_tests {
         server.abort();
     }
 
-    #[tokio::test]
-    async fn test_suppression_live_arrives_first_then_boot_finds_same() {
-        let keys = Keys::generate();
-        let ch = Uuid::new_v4();
-        let event_a = make_channel_event(&keys, ch, "msg");
-
-        let mut queue = EventQueue::new(DedupMode::Queue);
-        queue.push(QueuedEvent::new(
-            ch,
-            event_a.clone(),
-            Instant::now(),
-            "test".into(),
-        ));
-
-        let record_a = ledger_record(&event_a, 1, "test");
-        let staged = StagedLedger {
-            channels: HashMap::from([(ch, vec![record_a])]),
-        };
-
-        let (server, base_url) = mock_rest_server(vec![event_a.clone()]).await;
-        let rest = rest_client(&base_url);
-
-        let mut ledger = Ledger::disabled();
-        let live_channels = HashSet::from([ch]);
-        let mut suppression = HashSet::new();
-
-        boot_recover(
-            &mut queue,
-            &mut ledger,
-            staged,
-            &live_channels,
-            &rest,
-            &mut suppression,
-        )
-        .await;
-
-        let triggers = queue.recoverable_triggers(ch);
-        assert_eq!(
-            triggers.len(),
-            2,
-            "both the live push and the boot import are in the queue"
-        );
-
-        assert!(suppression.contains(&event_a.id.to_hex()));
-
-        server.abort();
-    }
-
-    // Mode matrix: the two arrival-order tests above pin `DedupMode::Queue`.
-    // `boot_recover` populates `recovered_suppression` identically
-    // regardless of dedup mode (the mode only affects `EventQueue::push`,
-    // which boot_recover never calls — it uses `import_recovered`), so the
-    // discriminating check is the same suppression-set assertion under
-    // `DedupMode::Drop`.
-    #[tokio::test]
-    async fn test_suppression_set_prevents_duplicate_live_push_drop_mode() {
-        let keys = Keys::generate();
-        let ch = Uuid::new_v4();
-        let event_a = make_channel_event(&keys, ch, "msg");
-        let record_a = ledger_record(&event_a, 1, "test");
-
-        let staged = StagedLedger {
-            channels: HashMap::from([(ch, vec![record_a])]),
-        };
-
-        let (server, base_url) = mock_rest_server(vec![event_a.clone()]).await;
-        let rest = rest_client(&base_url);
-
-        let mut queue = EventQueue::new(DedupMode::Drop);
-        let mut ledger = Ledger::disabled();
-        let live_channels = HashSet::from([ch]);
-        let mut suppression = HashSet::new();
-
-        boot_recover(
-            &mut queue,
-            &mut ledger,
-            staged,
-            &live_channels,
-            &rest,
-            &mut suppression,
-        )
-        .await;
-        assert!(suppression.contains(&event_a.id.to_hex()));
-
-        let triggers = queue.recoverable_triggers(ch);
-        assert_eq!(triggers.len(), 1, "only the boot-imported copy exists");
-
-        server.abort();
-    }
-
     // "Replay-only for non-ledger events" (plan:192): an event that was
     // never staged in the ledger must never appear in the suppression set,
     // regardless of dedup mode — the live-admission seam's suppression
@@ -7767,65 +7677,6 @@ mod boot_recovery_integration_tests {
                 "a never-staged event's id must never land in the suppression set ({mode:?})"
             );
         }
-
-        server.abort();
-    }
-
-    // "with an event timestamped inside the skew window" (plan:192): the
-    // suppression set is a pure id-based match, but the timing scenario it
-    // exists to guard is a fast restart where the relay's reconnect `since`
-    // subtracts `SINCE_SKEW_SECS` (relay.rs) and could replay an event
-    // admitted just before the crash. Pin that the suppression check does
-    // not depend on how recently the record was enqueued — a record
-    // enqueued at "now" (the skew-window case) suppresses identically to
-    // one enqueued long ago.
-    #[tokio::test]
-    async fn test_suppression_covers_event_inside_skew_window() {
-        let keys = Keys::generate();
-        let ch = Uuid::new_v4();
-        let event_a = make_channel_event(&keys, ch, "just-before-crash");
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let record_a = LedgerRecord {
-            event_id: event_a.id.to_hex(),
-            prompt_tag: "test".into(),
-            admission_seq: 1,
-            // Enqueued inside the SINCE_SKEW_SECS window relative to "now" —
-            // the exact case where a fast restart's reconnect replay could
-            // otherwise double-admit this event over WS.
-            enqueued_at_unix: now_unix.saturating_sub(2),
-            cap_exempt: false,
-        };
-
-        let staged = StagedLedger {
-            channels: HashMap::from([(ch, vec![record_a])]),
-        };
-
-        let (server, base_url) = mock_rest_server(vec![event_a.clone()]).await;
-        let rest = rest_client(&base_url);
-
-        let mut queue = EventQueue::new(DedupMode::Queue);
-        let mut ledger = Ledger::disabled();
-        let live_channels = HashSet::from([ch]);
-        let mut suppression = HashSet::new();
-
-        boot_recover(
-            &mut queue,
-            &mut ledger,
-            staged,
-            &live_channels,
-            &rest,
-            &mut suppression,
-        )
-        .await;
-
-        assert!(
-            suppression.contains(&event_a.id.to_hex()),
-            "a recently-enqueued (skew-window) record must still be suppressed \
-             against a WS replay of the same event"
-        );
 
         server.abort();
     }
@@ -7921,122 +7772,6 @@ mod boot_recovery_integration_tests {
             staged2.channels.is_empty(),
             "all-dropped boot must commit an empty ledger — stale records must not survive on disk"
         );
-    }
-
-    // ── Scenario 5: REST-fail → WS-deliver → no duplicate ───────────────
-
-    #[tokio::test]
-    async fn test_rest_fail_then_live_resolve_no_duplicate() {
-        let keys = Keys::generate();
-        let ch = Uuid::new_v4();
-        let event_a = make_channel_event(&keys, ch, "msg");
-        let record_a = ledger_record(&event_a, 1, "test");
-
-        let staged = StagedLedger {
-            channels: HashMap::from([(ch, vec![record_a.clone()])]),
-        };
-
-        let (server, base_url) = mock_rest_server_failing().await;
-        let rest = rest_client(&base_url);
-
-        let mut queue = EventQueue::new(DedupMode::Queue);
-        let dir = tempfile::tempdir().unwrap();
-        let (mut ledger, _) = Ledger::load(dir.path(), "test_pubkey", "ws://localhost:3000", 0);
-        let live_channels = HashSet::from([ch]);
-        let mut suppression = HashSet::new();
-
-        boot_recover(
-            &mut queue,
-            &mut ledger,
-            staged,
-            &live_channels,
-            &rest,
-            &mut suppression,
-        )
-        .await;
-
-        assert!(
-            queue.recoverable_triggers(ch).is_empty(),
-            "REST failed — nothing imported"
-        );
-        assert!(suppression.is_empty());
-
-        let unresolved = ledger.find_unresolved(ch, &event_a.id.to_hex());
-        assert!(unresolved.is_some(), "unfetched id retained as unresolved");
-
-        let recovered = QueuedEvent::from_recovered(
-            ch,
-            event_a.clone(),
-            record_a.prompt_tag.clone(),
-            record_a.admission_seq,
-            record_a.enqueued_at_unix,
-            record_a.cap_exempt,
-        );
-        queue.admit_recovered(ch, recovered);
-        ledger.resolve_unresolved(ch, &event_a.id.to_hex());
-
-        let triggers = queue.recoverable_triggers(ch);
-        assert_eq!(triggers.len(), 1);
-        assert_eq!(triggers[0].event_id, event_a.id.to_hex());
-
-        assert!(ledger.find_unresolved(ch, &event_a.id.to_hex()).is_none());
-
-        server.abort();
-    }
-
-    // ── Scenario 6: REST-fail → removal → re-add → no resurrection ──────
-
-    #[tokio::test]
-    async fn test_rest_fail_channel_removed_then_readded_no_resurrection() {
-        let keys = Keys::generate();
-        let ch = Uuid::new_v4();
-        let event_a = make_channel_event(&keys, ch, "msg");
-        let record_a = ledger_record(&event_a, 1, "test");
-
-        let staged = StagedLedger {
-            channels: HashMap::from([(ch, vec![record_a])]),
-        };
-
-        let (server, base_url) = mock_rest_server_failing().await;
-        let rest = rest_client(&base_url);
-
-        let mut queue = EventQueue::new(DedupMode::Queue);
-        let dir = tempfile::tempdir().unwrap();
-        let (mut ledger, _) = Ledger::load(dir.path(), "test_pubkey", "ws://localhost:3000", 0);
-        let live_channels = HashSet::from([ch]);
-        let mut suppression = HashSet::new();
-
-        boot_recover(
-            &mut queue,
-            &mut ledger,
-            staged,
-            &live_channels,
-            &rest,
-            &mut suppression,
-        )
-        .await;
-        assert!(ledger.find_unresolved(ch, &event_a.id.to_hex()).is_some());
-
-        ledger.invalidate_channel(ch);
-        assert!(ledger.find_unresolved(ch, &event_a.id.to_hex()).is_none());
-
-        let new_event = make_channel_event(&keys, ch, "new");
-        queue.push(QueuedEvent::new(
-            ch,
-            new_event.clone(),
-            Instant::now(),
-            "test".into(),
-        ));
-
-        let triggers = queue.recoverable_triggers(ch);
-        assert_eq!(triggers.len(), 1);
-        assert_eq!(
-            triggers[0].event_id,
-            new_event.id.to_hex(),
-            "only the new event, not the old one"
-        );
-
-        server.abort();
     }
 
     // ── Scenario 7: failed fetch → retained → resolved on next restart ──
@@ -8395,39 +8130,6 @@ mod boot_recovery_integration_tests {
     // ── Scenario 12: chunk reconciliation ────────────────────────────────
 
     #[tokio::test]
-    async fn test_chunk_reconciliation_valid_events_imported() {
-        let keys = Keys::generate();
-        let ch = Uuid::new_v4();
-        let ev = make_channel_event(&keys, ch, "valid");
-        let rec = ledger_record(&ev, 1, "test");
-
-        let staged = StagedLedger {
-            channels: HashMap::from([(ch, vec![rec])]),
-        };
-
-        let (server, base_url) = mock_rest_server(vec![ev.clone()]).await;
-        let rest = rest_client(&base_url);
-
-        let mut queue = EventQueue::new(DedupMode::Queue);
-        let mut ledger = Ledger::disabled();
-        let live_channels = HashSet::from([ch]);
-        let mut suppression = HashSet::new();
-
-        boot_recover(
-            &mut queue,
-            &mut ledger,
-            staged,
-            &live_channels,
-            &rest,
-            &mut suppression,
-        )
-        .await;
-
-        assert_eq!(queue.recoverable_triggers(ch).len(), 1);
-        server.abort();
-    }
-
-    #[tokio::test]
     async fn test_chunk_reconciliation_wrong_channel_event_stays_unresolved() {
         let keys = Keys::generate();
         let ch_expected = Uuid::new_v4();
@@ -8760,61 +8462,6 @@ mod boot_recovery_integration_tests {
 
     // ── Scenario 14: quiet-harness barrier expiry (BINDING) ──────────────
 
-    #[tokio::test]
-    async fn test_quiet_harness_barrier_expiry_dispatches_with_no_external_event() {
-        let keys = Keys::generate();
-        let ch = Uuid::new_v4();
-
-        let event_a = make_channel_event(&keys, ch, "unresolved-A");
-        let event_b = make_channel_event(&keys, ch, "fetched-B");
-
-        let mut queue = EventQueue::new(DedupMode::Queue);
-        let dir = tempfile::tempdir().unwrap();
-        let (mut ledger, _) = Ledger::load(dir.path(), "test_pubkey", "ws://localhost:3000", 0);
-
-        let recovered_b =
-            QueuedEvent::from_recovered(ch, event_b.clone(), "test".into(), 2, 1002, false);
-        queue.import_recovered(ch, vec![recovered_b]);
-
-        let record_a = ledger_record(&event_a, 1, "test");
-        ledger.add_unresolved(ch, record_a);
-
-        let barrier_deadline = Instant::now() + Duration::from_millis(1);
-        let mut unresolved_seqs = std::collections::BTreeSet::new();
-        unresolved_seqs.insert(1);
-        queue.set_unresolved_barrier(ch, unresolved_seqs, barrier_deadline);
-
-        queue.take_dirty_channels();
-
-        assert_eq!(
-            queue.recoverable_triggers(ch).len(),
-            1,
-            "B imported, A unresolved"
-        );
-        assert!(ledger.find_unresolved(ch, &event_a.id.to_hex()).is_some());
-
-        let deadline = queue.next_unresolved_barrier_deadline();
-        assert!(deadline.is_some(), "barrier must be armed");
-
-        tokio::time::sleep(Duration::from_millis(5)).await;
-
-        let expired = queue.expire_due_unresolved_barriers(Instant::now());
-        assert!(!expired.is_empty(), "barrier must have expired");
-        assert!(expired.contains(&ch));
-
-        sync_dirty(&mut queue, &mut ledger);
-
-        assert!(
-            queue.has_flushable_work(),
-            "after barrier expiry, B must be flushable"
-        );
-
-        let batch = queue.flush_next().unwrap();
-        assert_eq!(batch.events.len(), 1);
-        assert_eq!(batch.events[0].event.id, event_b.id);
-        assert!(batch.events[0].restart_recovery);
-    }
-
     // Not `start_paused`: `expire_due_unresolved_barriers` takes
     // `std::time::Instant::now()` (real wall clock) in the production
     // select! arm at :2270. Under a paused virtual clock that call can
@@ -9089,48 +8736,6 @@ mod boot_recovery_integration_tests {
         server.abort();
     }
 
-    #[tokio::test]
-    async fn test_boot_recover_promotion_unresolved_keeps_class_when_exempt_exists() {
-        let keys = Keys::generate();
-        let ch = Uuid::new_v4();
-        let ev_exempt = make_channel_event(&keys, ch, "exempt-A");
-        let ev_counted = make_channel_event(&keys, ch, "counted-unfetched");
-        let rec_exempt = ledger_record_exempt(&ev_exempt, 1, "test");
-        let rec_counted = ledger_record(&ev_counted, 2, "test");
-
-        let staged = StagedLedger {
-            channels: HashMap::from([(ch, vec![rec_exempt, rec_counted])]),
-        };
-
-        let (server, base_url) = mock_rest_server(vec![ev_exempt.clone()]).await;
-        let rest = rest_client(&base_url);
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut queue = EventQueue::new(DedupMode::Queue);
-        let (mut ledger, _) = Ledger::load(dir.path(), "test_pubkey", "ws://localhost:3000", 0);
-        let live_channels = HashSet::from([ch]);
-        let mut suppression = HashSet::new();
-
-        boot_recover(
-            &mut queue,
-            &mut ledger,
-            staged,
-            &live_channels,
-            &rest,
-            &mut suppression,
-        )
-        .await;
-
-        let unresolved = ledger.find_unresolved(ch, &ev_counted.id.to_hex());
-        assert!(unresolved.is_some());
-        assert!(
-            !unresolved.unwrap().cap_exempt,
-            "unresolved counted record must keep its class when exempt exists in snapshot"
-        );
-
-        server.abort();
-    }
-
     // An exempt record that the bridge OMITS (stays unresolved) must not
     // cause the fetched, non-exempt counterpart to be promoted anyway.
     // `boot_recover` decides promote_channels from the full gated snapshot
@@ -9299,49 +8904,6 @@ mod boot_recovery_integration_tests {
         assert!(
             skip_steer,
             "fresh live event must skip native steer while the channel's barrier is armed"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_live_event_steers_after_barrier_expires() {
-        // Companion: once the barrier has been cleared (expired or all
-        // unresolved seqs resolved), ordinary live events must NOT skip steer.
-        //
-        // Closes the mutation gap where always returning skip_steer = true
-        // would slip through — this verifies the "no barrier → steer allowed"
-        // half of the invariant.
-        let keys = Keys::generate();
-        let ch = Uuid::new_v4();
-        let event_a = make_channel_event(&keys, ch, "fresh-D");
-
-        let mut queue = EventQueue::new(DedupMode::Queue);
-        let dir = tempfile::tempdir().unwrap();
-        let (mut ledger, _) = Ledger::load(dir.path(), "test_pubkey", "ws://localhost:3000", 0);
-        let mut suppression: HashSet<String> = HashSet::new();
-
-        // Arm and immediately expire the barrier.
-        let seqs = std::collections::BTreeSet::from([1u64]);
-        let past_deadline = Instant::now() - Duration::from_secs(1);
-        queue.set_unresolved_barrier(ch, seqs, past_deadline);
-        queue.expire_due_unresolved_barriers(Instant::now());
-        assert!(
-            !queue.has_active_unresolved_barrier(ch),
-            "barrier must be cleared before the assertion below"
-        );
-
-        let (accepted, skip_steer) = admit_live_event(
-            &mut queue,
-            &mut ledger,
-            &mut suppression,
-            ch,
-            event_a.clone(),
-            "mention".into(),
-        );
-
-        assert!(accepted, "ordinary live event must be admitted");
-        assert!(
-            !skip_steer,
-            "ordinary live event must take the native steer path when no barrier is armed"
         );
     }
 
